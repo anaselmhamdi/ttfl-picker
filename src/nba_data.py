@@ -1,6 +1,5 @@
 """Fetch NBA schedule and player stats via nba_api."""
 
-import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -8,7 +7,7 @@ import pandas as pd
 from nba_api.stats.endpoints import (
     CommonTeamRoster,
     PlayerGameLog,
-    ScoreboardV2,
+    ScoreboardV3,
 )
 from nba_api.stats.static import players, teams
 
@@ -34,39 +33,28 @@ def get_todays_games(date: str | None = None) -> list[dict]:
     if date is None:
         date = datetime.now().strftime("%Y-%m-%d")
 
-    # Convert to MM/DD/YYYY format for nba_api
-    date_obj = datetime.strptime(date, "%Y-%m-%d")
-    game_date = date_obj.strftime("%m/%d/%Y")
-
-    scoreboard = nba_api_call(ScoreboardV2, critical=True, game_date=game_date)
-    games_df = scoreboard.get_data_frames()[0]  # GameHeader
+    scoreboard = nba_api_call(ScoreboardV3, critical=True, game_date=date, league_id="00")
+    games_df = scoreboard.game_header.get_data_frame()
+    line_df = scoreboard.line_score.get_data_frame()
+    team_ids = {(r["gameId"], r["teamTricode"]): int(r["teamId"]) for _, r in line_df.iterrows()}
 
     games = []
     for _, row in games_df.iterrows():
+        game_id = row["gameId"]
+        # gameCode is "YYYYMMDD/AWAYHOME"
+        matchup = str(row["gameCode"]).split("/")[-1]
         game_data = {
-            "game_id": row["GAME_ID"],
-            "home_team_id": row["HOME_TEAM_ID"],
-            "away_team_id": row["VISITOR_TEAM_ID"],
-            "game_status": row.get("GAME_STATUS_TEXT", ""),
+            "game_id": game_id,
+            "home_team_id": team_ids.get((game_id, matchup[3:6])),
+            "away_team_id": team_ids.get((game_id, matchup[:3])),
+            "game_status": row.get("gameStatusText", ""),
+            "game_time_utc": None,
         }
 
-        # Parse game time by combining date from GAME_DATE_EST and time from GAME_STATUS_TEXT
-        # GAME_DATE_EST only has the date (midnight), actual time is in GAME_STATUS_TEXT (e.g. "7:00 pm ET")
-        game_date_est = row.get("GAME_DATE_EST")
-        game_status_text = str(row.get("GAME_STATUS_TEXT", "")).strip()
-        game_data["game_time_utc"] = None
-
-        if game_date_est:
-            try:
-                base_date = datetime.strptime(str(game_date_est), "%Y-%m-%dT%H:%M:%S")
-                # Try parsing time from GAME_STATUS_TEXT (e.g. "7:00 pm ET", "10:00 pm ET")
-                time_match = re.match(r"(\d{1,2}:\d{2}\s*[ap]m)\s*ET", game_status_text, re.IGNORECASE)
-                if time_match:
-                    time_part = datetime.strptime(time_match.group(1).strip(), "%I:%M %p")
-                    game_dt = base_date.replace(hour=time_part.hour, minute=time_part.minute)
-                    game_data["game_time_utc"] = game_dt.replace(tzinfo=TZ_EST)
-            except (ValueError, TypeError):
-                pass
+        try:
+            game_data["game_time_utc"] = datetime.fromisoformat(str(row["gameTimeUTC"]).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            pass
 
         games.append(game_data)
 
